@@ -125,7 +125,8 @@ class S3
 	 * @param array $s3_storages current storage config, array of array with keys 'endpoint', 'accessKeyId', 'accessKeySecret' and 'Bucket'
 	 * @param ?string[] &$msgs messages about what was done, contain access-key-IDs, but never secrets
 	 * @param bool $dry_run true: only report, do not change anything
-	 * @param ?callable $store called with the new storage config (array) before the replaced keys are deleted
+	 * @param ?callable $store called with the new storage config (array) before the replaced keys are deleted,
+	 *	if it returns false (all other return values are ignored), the replaced keys are NOT deleted, as something still uses them
 	 * @return array[] new storage config, identical to $s3_storages if nothing was (or in dry-run would be) rotated
 	 * @throws \Exception if the new key does not work or $store fails
 	 */
@@ -151,6 +152,7 @@ class S3
 			return $s3_storages;
 		}
 		$new_storages = $s3_storages;
+		$keep_replaced = false;
 		$replaced = [];	// old access-key-ID => user
 		$created = [];	// new access-key-ID => user, to delete again on error
 		try {
@@ -159,7 +161,7 @@ class S3
 				// the user is normally s3@$instance, but eg. after a change of the primary domain, the key belongs to an other user
 				try {
 					$user = Cloud\User::get('s3@'.$instance, 3);
-					$keys = $user->getS3keys();
+					$keys = $user->listS3keys();	// read-only, getS3keys() would create a key, if the user has none
 					error_log(__METHOD__."('$instance') user $user->email found with key(s) ".implode(',', array_map(static function($key)
 					{
 						return $key->id;
@@ -219,7 +221,7 @@ class S3
 				}
 				if ($store)
 				{
-					$store($new_storages);
+					$keep_replaced = $store($new_storages) === false;
 					error_log(__METHOD__."('$instance') new config with ".implode(',', array_unique(array_column($new_storages, 'accessKeyId')))." stored");
 				}
 			}
@@ -241,6 +243,11 @@ class S3
 		// the new config is stored, now delete the replaced keys
 		foreach($replaced as $old_id => $user)
 		{
+			if ($keep_replaced)
+			{
+				$msgs[] = "$old_id NOT deleted, still in use";
+				continue;
+			}
 			try {
 				$user->deleteS3key($old_id);
 				error_log(__METHOD__."('$instance') replaced key $old_id deleted");
