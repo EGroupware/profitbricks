@@ -345,39 +345,8 @@ class S3
 						'region' => $region,
 					]);
 					try {
-						$request = $s3->listObjectsV2([
-							'Bucket' => $storage['Bucket'],
-						]);
-						$objects = [];
-						/** @var $file AwsObject */
-						foreach($request->getIterator() as $file)
-						{
-							$objects[] = ['Key' => $file->getKey()];
-							if (count($objects) === 1000)
-							{
-								$s3->deleteObjects([
-									'Bucket' => $storage['Bucket'],
-									'Delete' => [
-										'Objects' => $objects,
-									],
-								])->resolve();
-								$objects = [];
-							}
-						}
-						if ($objects)
-						{
-							$s3->deleteObjects([
-								'Bucket' => $storage['Bucket'],
-								'Delete' => [
-									'Objects' => $objects,
-								],
-							])->resolve();
-						}
-						// if we have just deleted some files, give it a little time, otherwise with get a 409 Bucket not empty
-						if (isset($file))
-						{
-							sleep(1);
-						}
+						// delete all objects, versions and unfinished uploads and check the bucket is really empty, before deleting it
+						self::emptyBucket($s3, $storage['Bucket']);
 						$s3->deleteBucket([
 							'Bucket' => $storage['Bucket'],
 						])->resolve();
@@ -393,7 +362,7 @@ class S3
 								sleep(1);
 								return self::delete($instance, $s3_storages, $retry-1);
 							}
-							$e->detail = $e->getAwsMessage().' ('.$e->getAwsCode().')';
+							$e->detail = method_exists($e, 'getAwsMessage') ? $e->getAwsMessage().' ('.$e->getAwsCode().')' : $e->getMessage();
 							throw $e;
 						}
 					}
@@ -403,6 +372,115 @@ class S3
 
 		// finally delete the user
 		$user->delete();
+	}
+
+	/**
+	 * Delete everything in a bucket: objects, versions, delete-markers and unfinished multipart uploads, and check it is really empty
+	 *
+	 * A bucket can only be deleted if all of these are gone (409 BucketNotEmpty otherwise), ListObjectsV2 shows only the current objects.
+	 * DeleteObjects answers 200 even if single objects could not be deleted, so we check the errors in the answer and finally
+	 * ask for remaining objects, instead of just trying to delete the bucket.
+	 *
+	 * @param AsyncAws\S3\S3Client $s3
+	 * @param string $bucket
+	 * @throws \Exception if the bucket could not be emptied, with the first errors in the message
+	 */
+	protected static function emptyBucket(AsyncAws\S3\S3Client $s3, string $bucket) : void
+	{
+		$errors = [];
+		$deleted = false;
+		$delete = static function(array $objects) use ($s3, $bucket, &$errors, &$deleted)
+		{
+			$result = $s3->deleteObjects(['Bucket' => $bucket, 'Delete' => ['Objects' => $objects]]);
+			$result->resolve();
+			foreach($result->getErrors() as $error)
+			{
+				$errors[] = $error->getKey().': '.$error->getCode().' '.$error->getMessage();
+			}
+			$deleted = true;
+		};
+		// the current objects
+		$objects = [];
+		/** @var $file AwsObject */
+		foreach($s3->listObjectsV2(['Bucket' => $bucket])->getIterator() as $file)
+		{
+			$objects[] = ['Key' => $file->getKey()];
+			if (count($objects) === 1000)
+			{
+				$delete($objects);
+				$objects = [];
+			}
+		}
+		if ($objects)
+		{
+			$delete($objects);
+		}
+		// versions, delete-markers and unfinished multipart uploads
+		$deleted = self::deleteVersionsAndUploads($s3, $bucket, $delete) || $deleted;
+		// if we have just deleted something, give it a little time, otherwise we get a 409 BucketNotEmpty
+		if ($deleted)
+		{
+			sleep(1);
+		}
+		// is there still something?
+		foreach($s3->listObjectsV2(['Bucket' => $bucket, 'MaxKeys' => 1])->getContents(true) as $file)
+		{
+			$errors[] = 'object '.$file->getKey().' still exists';
+		}
+		if ($errors)
+		{
+			throw new \Exception("Failed to empty bucket '$bucket': ".count($errors)." error(s), eg. ".implode('; ', array_slice($errors, 0, 3)));
+		}
+	}
+
+	/**
+	 * Delete all versions and delete-markers (of versioned buckets) and abort unfinished multipart uploads of a bucket
+	 *
+	 * Errors listing them (eg. a server not supporting it) are only logged, the final check of emptyBucket() gives the real answer.
+	 *
+	 * @param AsyncAws\S3\S3Client $s3
+	 * @param string $bucket
+	 * @param callable $delete called with arrays of objects with keys 'Key' and 'VersionId' to delete, checks the result for errors
+	 * @return bool true if something was deleted
+	 */
+	protected static function deleteVersionsAndUploads(AsyncAws\S3\S3Client $s3, string $bucket, callable $delete) : bool
+	{
+		$deleted = false;
+		try {
+			foreach(['getVersions', 'getDeleteMarkers'] as $method)
+			{
+				$objects = [];
+				foreach($s3->listObjectVersions(['Bucket' => $bucket])->$method() as $item)
+				{
+					$objects[] = array_filter(['Key' => $item->getKey(), 'VersionId' => $item->getVersionId()]);
+					if (count($objects) === 1000)
+					{
+						$delete($objects);
+						$objects = [];
+						$deleted = true;
+					}
+				}
+				if ($objects)
+				{
+					$delete($objects);
+					$deleted = true;
+				}
+			}
+		}
+		catch (\Throwable $e) {
+			error_log(__METHOD__."('$bucket') deleting versions failed: ".$e->getMessage());
+		}
+		try {
+			foreach($s3->listMultipartUploads(['Bucket' => $bucket])->getUploads() as $upload)
+			{
+				$s3->abortMultipartUpload(['Bucket' => $bucket, 'Key' => $upload->getKey(), 'UploadId' => $upload->getUploadId()])->resolve();
+				$deleted = true;
+			}
+		}
+		catch (\Throwable $e) {
+			error_log(__METHOD__."('$bucket') aborting multipart uploads failed: ".$e->getMessage());
+		}
+		return $deleted;
 	}
 
 	static function list(array $storage, ?string $start_after=null, int $rows=100)
