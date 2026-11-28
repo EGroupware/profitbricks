@@ -52,9 +52,14 @@ class profitbricks_api
 	 */
 	static function jwtExpires(string $token, string $min='2month', Api\DateTime &$exp=null)
 	{
-		list(, $payload) = explode('.', $token);
-		$data = json_decode(base64_decode($payload), true, 512, JSON_THROW_ON_ERROR);
-
+		// a JWT has 3 parts separated by dots, the payload is base64url encoded (- and _ instead of + and /, no padding)
+		$parts = explode('.', trim($token));
+		$data = count($parts) === 3 ? json_decode(base64_decode(strtr($parts[1], '-_', '+/')), true) : null;
+		if (!is_array($data) || empty($data['exp']))
+		{
+			throw new Api\Exception\WrongParameter('The configured IONOS API token is NOT a valid JWT: enter the token itself '.
+				'(3 parts separated by dots, starting with "eyJ"), NOT the ID of the token shown in the DCD token manager!');
+		}
 		$exp = new Api\DateTime($data['exp']);
 
 		return $exp < new Api\DateTime($min);
