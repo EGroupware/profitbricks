@@ -99,12 +99,22 @@ class User extends Base
 	 */
 	public function getS3keys()
 	{
-		$keys = [];
-		foreach($this->entities['s3Keys']['items'] ?: [self::call(self::BASE."/$this->id/s3keys", [], [], 'POST')] as $item)
+		return $this->listS3keys() ?: [$this->addS3key()];
+	}
+
+	/**
+	 * List the s3 keys of the user READ-ONLY, in contrast to getS3keys() this never creates a key
+	 *
+	 * The keys in $this->entities are NOT reliable (older keys are missing there), so we always ask for them explicitly.
+	 *
+	 * @return S3key[]
+	 */
+	public function listS3keys() : array
+	{
+		return array_map(static function(array $item)
 		{
-			$keys[] = new S3key($item);
-		}
-		return $keys;
+			return new S3key($item);
+		}, self::call(self::BASE."/$this->id/s3keys", ['depth' => 1]));
 	}
 
 	/**
@@ -145,7 +155,13 @@ class User extends Base
 			foreach($items as $item)
 			{
 				++$scanned;
-				foreach($item['entities']['s3Keys']['items'] ?? [] as $key)
+				$user_keys = $item['entities']['s3Keys']['items'] ?? [];
+				if (!$user_keys)
+				{
+					// keys are missing in the list of users, even if the user has some: ask for them (never creates a key)
+					$user_keys = self::call(static::BASE.'/'.$item['id'].'/s3keys', ['depth' => 1], [], 'GET', '', 10.0);
+				}
+				foreach($user_keys as $key)
 				{
 					++$keys;
 					if (($key['id'] ?? null) === $accessKeyId)
