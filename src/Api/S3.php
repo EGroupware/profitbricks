@@ -115,6 +115,172 @@ class S3
 	}
 
 	/**
+	 * Rotate the S3 keys of an instance
+	 *
+	 * For each distinct IONOS S3 key used by the given storages: find the owning IONOS user, create a new key for it,
+	 * check the new key works, let the caller store the new storage config ($store), and then delete the replaced key.
+	 * If anything fails before the new config is stored, the new key is deleted again and the old one stays in use.
+	 *
+	 * @param string $instance hostname of instance
+	 * @param array $s3_storages current storage config, array of array with keys 'endpoint', 'accessKeyId', 'accessKeySecret' and 'Bucket'
+	 * @param ?string[] &$msgs messages about what was done, contain access-key-IDs, but never secrets
+	 * @param bool $dry_run true: only report, do not change anything
+	 * @param ?callable $store called with the new storage config (array) before the replaced keys are deleted
+	 * @return array[] new storage config, identical to $s3_storages if nothing was (or in dry-run would be) rotated
+	 * @throws \Exception if the new key does not work or $store fails
+	 */
+	static function rotate(string $instance, array $s3_storages, ?array &$msgs=null, bool $dry_run=false, ?callable $store=null) : array
+	{
+		$msgs = [];
+		$regions = [
+			'https://s3-eu-central-1.ionoscloud.com' => 'de',
+			'https://s3-eu-central-2.ionoscloud.com' => 'eu-central-2',
+		];
+		// storages grouped by their access-key-ID, only the IONOS ones
+		$by_key = [];
+		foreach($s3_storages as $n => $storage)
+		{
+			if (isset($regions[$storage['endpoint'] ?? '']) && !empty($storage['accessKeyId']))
+			{
+				$by_key[$storage['accessKeyId']][] = $n;
+			}
+		}
+		if (!$by_key)
+		{
+			$msgs[] = 'no IONOS S3 storage, nothing to rotate';
+			return $s3_storages;
+		}
+		$new_storages = $s3_storages;
+		$replaced = [];	// old access-key-ID => user
+		$created = [];	// new access-key-ID => user, to delete again on error
+		try {
+			foreach($by_key as $old_id => $indexes)
+			{
+				// the user is normally s3@$instance, but eg. after a change of the primary domain, the key belongs to an other user
+				try {
+					$user = Cloud\User::get('s3@'.$instance, 3);
+					$owns = array_filter($user->getS3keys(), static function($key) use ($old_id)
+					{
+						return $key->id === $old_id;
+					});
+					if (!$owns) $user = null;
+				}
+				catch (Api\Exception\NotFound $e) {
+					$user = null;
+				}
+				if (!$user && !($user = Cloud\User::byS3keyId($old_id)))
+				{
+					$msgs[] = "$old_id: owner of the key NOT found, not rotated";
+					continue;
+				}
+				if ($dry_run)
+				{
+					$msgs[] = "$old_id: would be replaced by a new key of user $user->email";
+					continue;
+				}
+				$new = $user->addS3key();
+				$created[$new->id] = $user;
+				// a new key needs a moment before IONOS accepts it
+				$storage = $s3_storages[$indexes[0]];
+				self::checkKey($storage['endpoint'], $regions[$storage['endpoint']], $new->id, $new->secretKey);
+
+				foreach($indexes as $n)
+				{
+					$new_storages[$n]['accessKeyId'] = $new->id;
+					$new_storages[$n]['accessKeySecret'] = $new->secretKey;
+				}
+				$replaced[$old_id] = $user;
+				$msgs[] = "$old_id -> $new->id (user $user->email)";
+			}
+			if ($replaced)
+			{
+				// bucket names and endpoints always come from the config of the instance and must NEVER change (eg. the bucket of
+				// an instance can be named after a former primary domain), only the access key and secret are allowed to differ
+				$strip = static function(array $storage)
+				{
+					return array_diff_key($storage, ['accessKeyId' => true, 'accessKeySecret' => true]);
+				};
+				if (array_map($strip, $new_storages) !== array_map($strip, $s3_storages))
+				{
+					throw new \LogicException("Refusing to rotate S3 keys of $instance: buckets / endpoints would change!");
+				}
+				if ($store)
+				{
+					$store($new_storages);
+				}
+			}
+		}
+		catch (\Throwable $e)
+		{
+			// never leave unused new keys around, the old ones are still in use
+			foreach($created as $id => $user)
+			{
+				try {
+					$user->deleteS3key($id);
+				}
+				catch (\Throwable $e2) {
+					error_log(__METHOD__."('$instance') failed to delete new key $id after error: ".$e2->getMessage());
+				}
+			}
+			throw $e;
+		}
+		// the new config is stored, now delete the replaced keys
+		foreach($replaced as $old_id => $user)
+		{
+			try {
+				$user->deleteS3key($old_id);
+				$msgs[] = "$old_id deleted";
+			}
+			catch (\Throwable $e) {
+				$msgs[] = "$old_id: NOT deleted: ".$e->getMessage();
+			}
+		}
+		return $replaced ? $new_storages : $s3_storages;
+	}
+
+	/**
+	 * Check an S3 key works, by listing the buckets, retrying for up to about a minute, as new keys are not active immediately
+	 *
+	 * @param string $endpoint
+	 * @param string $region
+	 * @param string $accessKeyId
+	 * @param string $accessKeySecret
+	 * @throws \Exception if the key does not work
+	 */
+	protected static function checkKey(string $endpoint, string $region, string $accessKeyId, string $accessKeySecret)
+	{
+		// AsyncAWS does NOT validate IONOS LocationConstraint / regions,
+		// so we have to overwrite / alias the constraint class
+		if (!class_exists('AsyncAws\S3\Enum\BucketLocationConstraint', false))
+		{
+			class_alias(AlwaysExists::class, 'AsyncAws\S3\Enum\BucketLocationConstraint');
+		}
+		$s3 = new AsyncAws\S3\S3Client([
+			'endpoint' => $endpoint,
+			'accessKeyId' => $accessKeyId,
+			'accessKeySecret' => $accessKeySecret,
+			'region' => $region,
+		]);
+		for($try = 1; ; ++$try)
+		{
+			try {
+				foreach($s3->listBuckets([])->getBuckets() as $bucket)
+				{
+					break;
+				}
+				return;
+			}
+			catch (\Throwable $e) {
+				if ($try >= 20)
+				{
+					throw new \Exception("New S3 key $accessKeyId does not work: ".$e->getMessage());
+				}
+				sleep(3);
+			}
+		}
+	}
+
+	/**
 	 * Generate a shortcut (without "."!) for a fully qualified instance-/host-name
 	 *
 	 * @param string $instance

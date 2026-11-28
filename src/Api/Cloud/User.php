@@ -106,4 +106,52 @@ class User extends Base
 		}
 		return $keys;
 	}
+
+	/**
+	 * Create a NEW s3 key for the user, the existing ones stay valid
+	 *
+	 * @link https://api.ionos.com/docs/cloud/v6/#tag/User-S3-keys/operation/umUsersS3keysPost
+	 * @return S3key new key incl. secretKey
+	 */
+	public function addS3key() : S3key
+	{
+		return new S3key(self::call(self::BASE."/$this->id/s3keys", [], [], 'POST'));
+	}
+
+	/**
+	 * Delete an s3 key of the user
+	 *
+	 * @link https://api.ionos.com/docs/cloud/v6/#tag/User-S3-keys/operation/umUsersS3keysDelete
+	 * @param string $keyId ID of the key = access key ID
+	 */
+	public function deleteS3key(string $keyId)
+	{
+		self::call(self::BASE."/$this->id/s3keys/$keyId", [], [], 'DELETE');
+	}
+
+	/**
+	 * Find the user owning an S3 key by its access-key-ID, by looking at all users (expensive, use only as fallback)
+	 *
+	 * @param string $accessKeyId
+	 * @return ?static null if no user owns the key
+	 */
+	public static function byS3keyId(string $accessKeyId) : ?static
+	{
+		$limit = 50;
+		for($offset = 0; ; $offset += $limit)
+		{
+			$items = self::call(static::BASE, ['depth' => 3, 'offset' => $offset, 'limit' => $limit], [], 'GET', '', 30.0);
+			foreach($items as $item)
+			{
+				foreach($item['entities']['s3Keys']['items'] ?? [] as $key)
+				{
+					if (($key['id'] ?? null) === $accessKeyId)
+					{
+						return new static($item);
+					}
+				}
+			}
+			if (count($items) < $limit) return null;
+		}
+	}
 }

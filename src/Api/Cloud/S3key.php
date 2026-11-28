@@ -16,6 +16,7 @@ class S3key extends Base
 	const BASE = 'um/users/{userId}/s3keys';
 
 	protected string $secretKey;
+	protected ?bool $active = null;
 
 	static protected array $properties = [
 		'secretKey' => 'string',
