@@ -57,10 +57,8 @@ class S3
 			$msgs[] = lang('User created.');
 		}
 		if (!$group) $group = 'S3customers';
-		if (!array_filter($user->entities['groups']['items'] ?? [], static function($item) use ($group)
-		{
-			return $item['properties']['name'] === $group;
-		}) && $user->addMembership($group))
+		// addMembership() checks the membership itself, $user->entities['groups'] is not reliable and adding a member twice fails
+		if ($user->addMembership($group))
 		{
 			$msgs[] = lang('User added to group "%1"', $group);
 		}

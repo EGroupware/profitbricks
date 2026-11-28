@@ -71,21 +71,49 @@ class User extends Base
     }
 
 	/**
+	 * List the groups the user is a member of, always asking explicitly, as $this->entities['groups'] is NOT reliable
+	 *
+	 * @link https://api.ionos.com/docs/cloud/v6/#tag/User-management/operation/umUsersGroupsGet
+	 * @return array[] items with values for keys 'id' and 'properties' (with 'name', ...)
+	 */
+	public function listGroups() : array
+	{
+		return self::call(self::BASE."/$this->id/groups", ['depth' => 1]);
+	}
+
+	/**
+	 * Check if the user is a member of the given group
+	 *
+	 * @param string $group group-name or -ID
+	 * @return bool
+	 */
+	public function isMemberOf(string $group) : bool
+	{
+		foreach($this->listGroups() as $item)
+		{
+			if (($item['id'] ?? null) === $group || ($item['properties']['name'] ?? null) === $group)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Add user to group
+	 *
+	 * Adding an existing member makes IONOS answer with "[VDC-0-24] Persistence error", so we ask for the groups explicitly first.
 	 *
 	 * @param $group group-name or -ID
 	 * @return bool true added, false already a member
 	 */
 	public function addMembership($group)
 	{
-		$group = Group::get($group);
-		foreach($this->entities['groups']['items'] as $item)
+		if ($this->isMemberOf($group))
 		{
-			if ($group->id === $item['id'])
-			{
-				return false;
-			}
+			return false;
 		}
+		$group = Group::get($group);
 		$group->addMember($this);
 		return true;
 	}
