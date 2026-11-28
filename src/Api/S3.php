@@ -321,11 +321,38 @@ class S3
 	 */
 	static function delete(string $instance, array $s3_storages=[], int $retry=2)
 	{
-		$user = Cloud\User::get('s3@'.$instance);
+		// the user is normally s3@$instance, but eg. after renaming an instance (or changing its primary domain) the key belongs to an other user
+		$user = null;
+		try {
+			$user = Cloud\User::get('s3@'.$instance);
+		}
+		catch(Api\Exception\NotFound $e) {
+			// Cloud\Base::call() throws NotFound for any non 2xx status: only 404 / "no such user" means the user does not exist
+			if ($e->getCode() >= 401)
+			{
+				throw $e;
+			}
+		}
+		if (($key_id = $s3_storages[0]['accessKeyId'] ?? null) &&
+			(!$user || !array_filter($user->listS3keys(), static function($key) use ($key_id)
+			{
+				return $key->id === $key_id;
+			})) && ($owner = Cloud\User::byS3keyId($key_id)))
+		{
+			error_log(__METHOD__."('$instance') key $key_id belongs to user $owner->email");
+			$user = $owner;
+		}
+		if (!$user)
+		{
+			throw new Api\Exception\NotFound("IONOS user s3@$instance NOT found");
+		}
 
 		// AsyncAWS does NOT validate IONOS LocationConstraint / regions,
 		// so we have to overwrite / alias the constraint class
-		class_alias(AlwaysExists::class, 'AsyncAws\S3\Enum\BucketLocationConstraint');
+		if (!class_exists('AsyncAws\S3\Enum\BucketLocationConstraint', false))
+		{
+			class_alias(AlwaysExists::class, 'AsyncAws\S3\Enum\BucketLocationConstraint');
+		}
 
 		// explicitly delete first two buckets (not 3rd user supplied one!)
 		foreach(array_slice($s3_storages, 0, 2) as $storage)
@@ -370,8 +397,53 @@ class S3
 			}
 		}
 
+		// the user must NOT own any bucket any more: without the user (and its key) they can not be deleted and keep costing money
+		self::assertNoBuckets($user);
+
 		// finally delete the user
 		$user->delete();
+	}
+
+	/**
+	 * Check the given user does not own any bucket, using its own key, in both regions
+	 *
+	 * @param Cloud\User $user
+	 * @throws \Exception if the user still owns buckets or if that can not be checked
+	 */
+	protected static function assertNoBuckets(Cloud\User $user) : void
+	{
+		$keys = $user->listS3keys();
+		if (!$keys)
+		{
+			return;	// without a key there is no way to list or delete buckets
+		}
+		$key = $keys[0];
+		if (!class_exists('AsyncAws\S3\Enum\BucketLocationConstraint', false))
+		{
+			class_alias(AlwaysExists::class, 'AsyncAws\S3\Enum\BucketLocationConstraint');
+		}
+		$buckets = [];
+		foreach([
+			'de' => 'https://s3-eu-central-1.ionoscloud.com',
+			'eu-central-2' => 'https://s3-eu-central-2.ionoscloud.com',
+		] as $region => $endpoint)
+		{
+			$s3 = new AsyncAws\S3\S3Client([
+				'endpoint' => $endpoint,
+				'accessKeyId' => $key->id,
+				'accessKeySecret' => $key->secretKey,
+				'region' => $region,
+			]);
+			foreach($s3->listBuckets([])->getBuckets() as $bucket)
+			{
+				$buckets[$bucket->getName()] = true;
+			}
+		}
+		if ($buckets)
+		{
+			throw new \Exception("Refusing to delete user $user->email, as it still owns bucket(s) ".implode(', ', array_keys($buckets)).
+				': delete them first, they can not be deleted after the user is gone and keep costing money!');
+		}
 	}
 
 	/**
