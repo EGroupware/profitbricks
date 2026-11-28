@@ -159,7 +159,12 @@ class S3
 				// the user is normally s3@$instance, but eg. after a change of the primary domain, the key belongs to an other user
 				try {
 					$user = Cloud\User::get('s3@'.$instance, 3);
-					$owns = array_filter($user->getS3keys(), static function($key) use ($old_id)
+					$keys = $user->getS3keys();
+					error_log(__METHOD__."('$instance') user $user->email found with key(s) ".implode(',', array_map(static function($key)
+					{
+						return $key->id;
+					}, $keys)).", looking for $old_id");
+					$owns = array_filter($keys, static function($key) use ($old_id)
 					{
 						return $key->id === $old_id;
 					});
@@ -171,6 +176,7 @@ class S3
 					{
 						throw $e;
 					}
+					error_log(__METHOD__."('$instance') no user s3@$instance: ".$e->getMessage());
 					$user = null;
 				}
 				if (!$user && !($user = Cloud\User::byS3keyId($old_id)))

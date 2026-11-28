@@ -138,20 +138,27 @@ class User extends Base
 	public static function byS3keyId(string $accessKeyId) : ?static
 	{
 		$limit = 50;
+		$scanned = $keys = 0;
 		for($offset = 0; ; $offset += $limit)
 		{
 			$items = self::call(static::BASE, ['depth' => 3, 'offset' => $offset, 'limit' => $limit], [], 'GET', '', 30.0);
 			foreach($items as $item)
 			{
+				++$scanned;
 				foreach($item['entities']['s3Keys']['items'] ?? [] as $key)
 				{
+					++$keys;
 					if (($key['id'] ?? null) === $accessKeyId)
 					{
 						return new static($item);
 					}
 				}
 			}
-			if (count($items) < $limit) return null;
+			if (count($items) < $limit)
+			{
+				error_log(__METHOD__."('$accessKeyId') NOT found among $scanned users with $keys S3 keys");
+				return null;
+			}
 		}
 	}
 }
