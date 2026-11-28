@@ -465,10 +465,20 @@ abstract class Base implements \JsonSerializable
 		if (!empty(self::$config['username']) && !empty(self::$config['password']) && empty(self::$config['token']) ||
 			!empty(self::$config['token']) && \profitbricks_api::jwtExpires(self::$config['token'], '2month'))
 		{
-			if (($token = \profitbricks_api::tokenGenerate()))
-			{
-				Api\Config::save_value('token', self::$config['token']=$token, self::APP);
-				Api\Config::save_value('password', self::$config['password']=null, self::APP);
+			try {
+				if (($token = \profitbricks_api::tokenGenerate()))
+				{
+					Api\Config::save_value('token', self::$config['token']=$token, self::APP);
+					Api\Config::save_value('password', self::$config['password']=null, self::APP);
+				}
+			}
+			catch (\Throwable $e) {
+				// renewal failed (eg. "Basic Authentication is not allowed for the user"): keep using the existing token, as long as it is not expired
+				error_log(__METHOD__."() generating/renewing the IONOS API token failed: ".$e->getMessage());
+				if (empty(self::$config['token']) || \profitbricks_api::jwtExpires(self::$config['token'], 'now'))
+				{
+					throw $e;
+				}
 			}
 		}
 	}

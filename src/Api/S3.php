@@ -166,6 +166,11 @@ class S3
 					if (!$owns) $user = null;
 				}
 				catch (Api\Exception\NotFound $e) {
+					// Cloud\Base::call() throws NotFound for any non 2xx status: only 404 / "no such user" means the user does not exist
+					if ($e->getCode() >= 401)
+					{
+						throw $e;
+					}
 					$user = null;
 				}
 				if (!$user && !($user = Cloud\User::byS3keyId($old_id)))
@@ -178,8 +183,10 @@ class S3
 					$msgs[] = "$old_id: would be replaced by a new key of user $user->email";
 					continue;
 				}
+				error_log(__METHOD__."('$instance') creating a new key for $user->email to replace $old_id");
 				$new = $user->addS3key();
 				$created[$new->id] = $user;
+				error_log(__METHOD__."('$instance') created new key $new->id, checking it works");
 				// a new key needs a moment before IONOS accepts it
 				$storage = $s3_storages[$indexes[0]];
 				self::checkKey($storage['endpoint'], $regions[$storage['endpoint']], $new->id, $new->secretKey);
@@ -207,6 +214,7 @@ class S3
 				if ($store)
 				{
 					$store($new_storages);
+					error_log(__METHOD__."('$instance') new config with ".implode(',', array_unique(array_column($new_storages, 'accessKeyId')))." stored");
 				}
 			}
 		}
@@ -229,6 +237,7 @@ class S3
 		{
 			try {
 				$user->deleteS3key($old_id);
+				error_log(__METHOD__."('$instance') replaced key $old_id deleted");
 				$msgs[] = "$old_id deleted";
 			}
 			catch (\Throwable $e) {
